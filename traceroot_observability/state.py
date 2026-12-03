@@ -14,6 +14,10 @@ class SessionState:
     git_repo: str | None = None
     git_ref: str | None = None
     snapshots: dict = field(default_factory=dict)  # parent tool_use_id -> snapshot path
+    # ask key -> {"at": epoch seconds of the claim, "tries": attempts so far}.
+    # An ask is claimed before it is sent and only moves to emitted_ask_keys
+    # once the send is confirmed (see emit.handle_stop).
+    emit_claims: dict = field(default_factory=dict)
 
 
 def _dir(session_id: str) -> Path:

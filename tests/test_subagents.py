@@ -412,3 +412,116 @@ def test_subagent_full_parity_tool_spans(tmp_path, monkeypatch):
         f"Agent TOOL span end_time {agent_tool_span.end_time} < "
         f"max descendant end_time {max_desc_end}; containment violated"
     )
+
+
+# ---------------------------------------------------------------------------
+# Nested sub-agents: a sub-agent that launches its own sub-agent
+# ---------------------------------------------------------------------------
+
+def _agent_file(subagents_dir, name, tool_use_id, rows):
+    (subagents_dir / f"agent-{name}.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in rows) + "\n"
+    )
+    (subagents_dir / f"agent-{name}.meta.json").write_text(
+        json.dumps({"agentType": "general-purpose", "toolUseId": tool_use_id})
+    )
+
+
+def _launch_rows(ts_prefix, req_id, model, tool_use_id):
+    """A turn whose only action is launching a sub-agent with tool_use_id."""
+    return [
+        {"type": "user", "timestamp": f"{ts_prefix}:00Z",
+         "message": {"role": "user", "content": "delegate"}},
+        {"type": "assistant", "requestId": req_id, "timestamp": f"{ts_prefix}:01Z",
+         "message": {"id": req_id, "model": model,
+                     "content": [{"type": "tool_use", "id": tool_use_id, "name": "Agent", "input": {}}],
+                     "usage": {"input_tokens": 5, "output_tokens": 5}}},
+        {"type": "user", "timestamp": f"{ts_prefix}:02Z",
+         "message": {"role": "user", "content": [
+             {"type": "tool_result", "tool_use_id": tool_use_id, "content": "done"}]}},
+    ]
+
+
+def _nested_layout(tmp_path, monkeypatch, session_id):
+    monkeypatch.setattr(state, "STATE_ROOT", tmp_path / "state")
+    projects_dir = tmp_path / "projects"
+    subagents_dir = projects_dir / session_id / "subagents"
+    subagents_dir.mkdir(parents=True)
+    main_transcript = projects_dir / f"{session_id}.jsonl"
+    main_transcript.write_text("")
+    return main_transcript, subagents_dir
+
+
+def _build_main(main_transcript, session_id, tool_use_id):
+    from traceroot_observability.transcript import assemble_turns
+    turn = assemble_turns(_launch_rows("2026-06-22T01:00", "main-r1", "claude-opus-4-8", tool_use_id))[0]
+    tracer, exp = _make_tracer()
+    spans.build_turn_spans(
+        tracer, turn, session_id, (None, None), [], 20000,
+        subagent_emitter=subagents.make_emitter(session_id, str(main_transcript)),
+    )
+    return exp.get_finished_spans()
+
+
+def _tool(finished, tool_use_id):
+    return next(s for s in finished if s.attributes.get(spans.OI["TOOL_CALL_ID"]) == tool_use_id)
+
+
+def test_sub_sub_agent_spans_nest_under_the_inner_agent_tool_span(tmp_path, monkeypatch):
+    main_transcript, subagents_dir = _nested_layout(tmp_path, monkeypatch, "sess-nested")
+    # Level 1: launched by the main session, launches level 2.
+    _agent_file(subagents_dir, "outer", "toolu_OUTER",
+                _launch_rows("2026-06-22T01:01", "outer-r1", "claude-sonnet-4-5", "toolu_INNER"))
+    # Level 2: finishes well after everything above it.
+    _agent_file(subagents_dir, "inner", "toolu_INNER", [
+        {"type": "user", "timestamp": "2026-06-22T01:02:00Z",
+         "message": {"role": "user", "content": "inner task"}},
+        _assistant_row("inner-r1", "2026-06-22T01:05:00Z", "claude-haiku-4-5", "inner result"),
+    ])
+
+    finished = _build_main(main_transcript, "sess-nested", "toolu_OUTER")
+    outer_tool = _tool(finished, "toolu_OUTER")
+    inner_tool = _tool(finished, "toolu_INNER")
+    inner_llm = next(s for s in finished if s.attributes.get(spans.OI["MODEL"]) == "claude-haiku-4-5")
+
+    assert inner_tool.parent.span_id == outer_tool.context.span_id
+    assert inner_llm.parent.span_id == inner_tool.context.span_id
+    assert inner_llm.attributes[spans.OI["SESSION"]] == "sess-nested"
+    # Containment all the way up: each Agent span covers the work below it.
+    assert inner_tool.end_time >= inner_llm.end_time
+    assert outer_tool.end_time >= inner_tool.end_time
+    root = next(s for s in finished if s.parent is None)
+    assert root.end_time >= outer_tool.end_time
+    assert len({s.context.trace_id for s in finished}) == 1
+
+
+def test_nesting_stops_at_max_depth(tmp_path, monkeypatch):
+    monkeypatch.setattr(subagents, "MAX_SUBAGENT_DEPTH", 2)
+    main_transcript, subagents_dir = _nested_layout(tmp_path, monkeypatch, "sess-deep")
+    # A chain of four agents, each launching the next.
+    for level in (1, 2, 3):
+        _agent_file(subagents_dir, f"l{level}", f"toolu_L{level}",
+                    _launch_rows(f"2026-06-22T01:0{level}", f"l{level}-r1", f"model-l{level}", f"toolu_L{level + 1}"))
+    _agent_file(subagents_dir, "l4", "toolu_L4", [
+        {"type": "user", "timestamp": "2026-06-22T01:04:00Z",
+         "message": {"role": "user", "content": "leaf"}},
+        _assistant_row("l4-r1", "2026-06-22T01:04:01Z", "model-l4", "leaf"),
+    ])
+
+    finished = _build_main(main_transcript, "sess-deep", "toolu_L1")
+    models = {s.attributes.get(spans.OI["MODEL"]) for s in finished}
+    assert {"model-l1", "model-l2"} <= models
+    assert "model-l3" not in models and "model-l4" not in models
+    # The call that would have gone one level too deep still gets its TOOL span.
+    assert _tool(finished, "toolu_L3") is not None
+
+
+def test_agent_whose_sidecar_points_back_at_itself_does_not_loop(tmp_path, monkeypatch):
+    main_transcript, subagents_dir = _nested_layout(tmp_path, monkeypatch, "sess-loop")
+    # The agent's own transcript launches a call that resolves to the same file.
+    _agent_file(subagents_dir, "loop", "toolu_LOOP",
+                _launch_rows("2026-06-22T01:01", "loop-r1", "claude-sonnet-4-5", "toolu_LOOP"))
+
+    finished = _build_main(main_transcript, "sess-loop", "toolu_LOOP")
+    llm = [s for s in finished if s.attributes.get(spans.OI["MODEL"]) == "claude-sonnet-4-5"]
+    assert len(llm) == 1, "the looping transcript must be walked exactly once"

@@ -156,6 +156,11 @@ def handle_subagent_stop(payload: dict) -> None:
 # Nested span emitter factory (called from emit.handle_stop)
 # ---------------------------------------------------------------------------
 
+# How many sub-agent levels are walked below the main session. Level 1 is a
+# sub-agent of the main session, level 2 a sub-agent it launched, and so on.
+MAX_SUBAGENT_DEPTH = 5
+
+
 def make_emitter(session_id: str, transcript_path: str = ""):
     """
     Return a callable that emits nested LLM spans from a sub-agent snapshot.
@@ -172,41 +177,56 @@ def make_emitter(session_id: str, transcript_path: str = ""):
     spans.py) uses this to extend the parent TOOL span's end_time so that the
     async sub-agent work is contained within the Task/Agent span.
 
+    A sub-agent that launches its own sub-agent is walked the same way: the
+    nested transcript is resolved by the tool_use_id of the Task/Agent call in
+    the sub-agent's transcript, and its spans go under that call's TOOL span.
+    This stops at MAX_SUBAGENT_DEPTH levels, and a transcript already being
+    walked higher up the same chain is skipped, so a bad sidecar cannot loop.
+
     Fail-open: missing snapshot, bad JSON, or empty assistant messages all
     result in a no-op returning None, never a raise.
     """
 
-    def emit(
-        tracer,
-        parent_ctx,
-        tool_use_id: str,
-        sess: str,
-        max_chars: int,
-        parent_start_ns: int | None = None,
-    ) -> int | None:
-        path = resolve_subagent_transcript(session_id, tool_use_id, transcript_path)
-        if not path:
-            return None
+    def emitter_at(depth: int, walking: frozenset):
+        def emit(
+            tracer,
+            parent_ctx,
+            tool_use_id: str,
+            sess: str,
+            max_chars: int,
+            parent_start_ns: int | None = None,
+        ) -> int | None:
+            path = resolve_subagent_transcript(session_id, tool_use_id, transcript_path)
+            if not path:
+                return None
+            real = os.path.realpath(path)
+            if real in walking:
+                return None
 
-        records = transcript.read_all_records(path)
-        sub_turns = transcript.assemble_turns(records)
-        if not sub_turns:
-            return None
+            records = transcript.read_all_records(path)
+            sub_turns = transcript.assemble_turns(records)
+            if not sub_turns:
+                return None
 
-        max_end_ns: int | None = None
-
-        for sub_turn in sub_turns:
-            # v1: sub-sub-agents not recursed (subagent_emitter=None);
-            # Task tool spans will appear but without nested internals.
-            _, end = _s._build_turn_spans_into(
-                tracer, parent_ctx, sub_turn, sess, max_chars,
-                subagent_emitter=None,
-                start_floor_ns=parent_start_ns,
+            child = (
+                emitter_at(depth + 1, walking | {real})
+                if depth < MAX_SUBAGENT_DEPTH
+                else None
             )
-            if end is not None:
-                if max_end_ns is None or end > max_end_ns:
-                    max_end_ns = end
+            max_end_ns: int | None = None
 
-        return max_end_ns
+            for sub_turn in sub_turns:
+                _, end = _s._build_turn_spans_into(
+                    tracer, parent_ctx, sub_turn, sess, max_chars,
+                    subagent_emitter=child,
+                    start_floor_ns=parent_start_ns,
+                )
+                if end is not None:
+                    if max_end_ns is None or end > max_end_ns:
+                        max_end_ns = end
 
-    return emit
+            return max_end_ns
+
+        return emit
+
+    return emitter_at(1, frozenset())

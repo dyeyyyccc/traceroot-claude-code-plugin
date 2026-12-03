@@ -15,7 +15,18 @@ Design constraints:
 - emitted_ask_keys tracks which asks have been emitted by stable timestamp key;
   the whole transcript is re-parsed each Stop so cross-read-boundary splits
   never lose turns. Key-based tracking is out-of-order safe: asks complete
-  in any order and each is emitted exactly once.
+  in any order.
+- An ask is CLAIMED (state.emit_claims) before it is sent and only recorded in
+  emitted_ask_keys once its spans were built and the flush finished inside the
+  cap. If the build raises, the flush fails or times out, or the hook process
+  dies, the claim is left unconfirmed and a later Stop/SessionEnd sends the ask
+  again, up to _MAX_EMIT_TRIES times. Delivery is therefore at-least-once: a
+  flush that was cut off after the data had reached the server yields a
+  duplicate trace on retry, which is preferred over losing the ask.
+  Not covered: an export the server rejects outright (e.g. 401 for a bad key)
+  is swallowed inside the traceroot transport and looks like a finished flush
+  here. Refused connections, hangs and 5xx are covered: the transport keeps
+  retrying those past the cap.
 
 Ask grouping:
   A "task-notification" turn is one whose user text starts with <task-notification>.
@@ -35,7 +46,7 @@ from .config import load_config
 from . import state as _state
 from . import transcript as _t
 from . import spans as _s
-from .debug import debug_log
+from .debug import debug_log, debug_exc
 
 
 # ---------------------------------------------------------------------------
@@ -61,11 +72,9 @@ def _tracer(cfg, git):
     tracer = _trace.get_tracer("traceroot.claude-code")
 
     def flush():
-        try:
-            traceroot.flush()
-            traceroot.shutdown()
-        except Exception:
-            pass
+        # May raise: _capped_flush catches it and reports the flush as failed.
+        traceroot.flush()
+        traceroot.shutdown()
 
     return tracer, flush
 
@@ -100,11 +109,55 @@ def _resolve_git(payload, st):
 # Flush cap
 # ---------------------------------------------------------------------------
 
-def _capped_flush(flush):
-    """Run flush() on a daemon thread, joining with a 5s cap."""
-    th = threading.Thread(target=flush, daemon=True)
+_FLUSH_CAP_S = 5.0
+
+
+def _capped_flush(flush) -> bool:
+    """Run flush() on a daemon thread, joining with a _FLUSH_CAP_S cap.
+
+    Returns True only if flush() returned inside the cap without raising.
+    """
+    failed = []
+
+    def run():
+        try:
+            flush()
+        except Exception:
+            failed.append(True)
+            debug_exc("flush failed")
+
+    th = threading.Thread(target=run, daemon=True)
     th.start()
-    th.join(5.0)
+    th.join(_FLUSH_CAP_S)
+    return not th.is_alive() and not failed
+
+
+# ---------------------------------------------------------------------------
+# Emit claims
+# ---------------------------------------------------------------------------
+
+# A claim younger than this belongs to a hook run that may still be sending.
+# One run holds a claim for the span build plus at most _FLUSH_CAP_S.
+_CLAIM_TTL_S = 30.0
+# Sends attempted per ask before giving up on it.
+_MAX_EMIT_TRIES = 3
+
+
+def _settle_claims(session_id: str, confirmed: list, released: list) -> None:
+    """Record the outcome of a send: confirmed asks become emitted, released
+    asks keep their try count and can be claimed again straight away."""
+    with _state.session_lock(session_id):
+        st = _state.load_state(session_id)
+        emitted = set(st.emitted_ask_keys)
+        for key in confirmed:
+            emitted.add(key)
+            st.emit_claims.pop(key, None)
+        for key in released:
+            claim = st.emit_claims.get(key)
+            if isinstance(claim, dict):
+                claim["at"] = 0
+        st.emitted_ask_keys = sorted(emitted)
+        _state.save_state(session_id, st)
 
 
 # ---------------------------------------------------------------------------
@@ -255,19 +308,36 @@ def handle_stop(payload: dict, is_session_end: bool = False) -> None:
         asks = _t.group_turns_into_asks(turns, subagents_dir)
         git = _resolve_git(payload, st)
 
-        # Determine which asks to emit using key-based tracking (out-of-order safe)
+        # Determine which asks to emit using key-based tracking (out-of-order safe).
+        # Each one is claimed here and confirmed after the send (_settle_claims).
         emitted = set(st.emitted_ask_keys)
-        to_emit = []
-        newly_emitted_keys = []
+        now = time.time()
+        to_emit = []  # (key, ask_turns)
         for ask in asks:
             key = _ask_key(ask)
             if key in emitted:
                 continue
-            if _is_ask_complete(ask, is_session_end):
-                to_emit.append(ask)
-                newly_emitted_keys.append(key)
+            if not _is_ask_complete(ask, is_session_end):
+                continue
+            claim = st.emit_claims.get(key)
+            if not isinstance(claim, dict):
+                claim = {}
+            try:
+                tries = int(claim.get("tries") or 0)
+                claimed_at = float(claim.get("at") or 0)
+            except (TypeError, ValueError):
+                tries, claimed_at = 0, 0.0
+            if tries and 0 <= now - claimed_at < _CLAIM_TTL_S:
+                continue  # another hook run is sending this ask right now
+            if tries >= _MAX_EMIT_TRIES:
+                debug_log(f"Stop: giving up on ask {key} after {tries} failed sends")
+                emitted.add(key)
+                st.emit_claims.pop(key, None)
+                continue
+            st.emit_claims[key] = {"at": now, "tries": tries + 1}
+            to_emit.append((key, ask))
 
-        st.emitted_ask_keys = sorted(emitted | set(newly_emitted_keys))
+        st.emitted_ask_keys = sorted(emitted)
         _state.save_state(session_id, st)
 
     debug_log(
@@ -278,24 +348,42 @@ def handle_stop(payload: dict, is_session_end: bool = False) -> None:
     if not to_emit:
         return
 
-    tracer, flush = _tracer(cfg, git)
+    built: list = []
+    flushed = False
+    try:
+        tracer, flush = _tracer(cfg, git)
 
-    from .subagents import make_emitter
-    emitter = make_emitter(session_id, tpath)
+        from .subagents import make_emitter
+        emitter = make_emitter(session_id, tpath)
 
-    for ask_turns in to_emit:
-        _s.build_ask_spans(
-            tracer,
-            ask_turns,
-            session_id,
-            git,
-            ["claude-code"],
-            cfg.max_chars,
-            subagent_emitter=emitter,
-        )
+        for key, ask_turns in to_emit:
+            try:
+                _s.build_ask_spans(
+                    tracer,
+                    ask_turns,
+                    session_id,
+                    git,
+                    ["claude-code"],
+                    cfg.max_chars,
+                    subagent_emitter=emitter,
+                )
+            except Exception:
+                # One bad ask must not cost the others their send.
+                debug_exc(f"Stop: building ask {key} failed")
+                continue
+            built.append(key)
 
-    _capped_flush(flush)
-    debug_log(f"Stop: emitted {len(to_emit)} ask-traces, flush capped")
+        flushed = _capped_flush(flush)
+    finally:
+        confirmed = built if flushed else []
+        released = [key for key, _ in to_emit if key not in confirmed]
+        _settle_claims(session_id, confirmed, released)
+
+    debug_log(
+        f"Stop: built {len(built)} of {len(to_emit)} ask-traces,"
+        f" flush {'finished' if flushed else 'did not finish'},"
+        f" {len(released)} left for retry"
+    )
 
 
 def handle_subagent_stop(payload: dict) -> None:

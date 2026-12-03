@@ -73,10 +73,12 @@ If no traces show up in traceroot:
 
 1. Check that `uv --version` works in the shell you start Claude Code from.
 2. Check that `TRACEROOT_API_KEY` is set. Without it no traces are sent.
-3. Turn on debug logging and run a turn:
+3. Turn on debug logging:
 
    ```bash
    export TRACEROOT_PLUGIN_DEBUG=true
    ```
 
-   The hooks never block Claude Code, so errors are not shown there. With debug on, each hook run and any error is appended to `~/.claude/state/traceroot/debug.log`.
+   Then restart Claude Code from that shell and run a turn. A variable exported after Claude Code started does not reach the hooks.
+
+   The hooks never block Claude Code, so errors are not shown there. With debug on, `~/.claude/state/traceroot/debug.log` records each hook run, what it found in the transcript, and any error raised before the traces are sent, such as a missing SDK. A failure while sending (network down, rejected API key) is not written to this log.

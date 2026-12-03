@@ -324,8 +324,14 @@ def handle_subagent_stop(payload: dict) -> None:
 
 
 def handle_session_end(payload: dict) -> None:
-    """SessionEnd hook: flush any trailing ask not yet emitted by a Stop."""
-    cfg = load_config()
-    if not cfg.api_key:
-        return
-    handle_stop({**payload, "hook_event_name": "Stop"}, is_session_end=True)
+    """SessionEnd hook: flush any trailing ask not yet emitted by a Stop, then
+    remove state left behind by sessions that ended long ago."""
+    try:
+        cfg = load_config()
+        if cfg.api_key:
+            handle_stop({**payload, "hook_event_name": "Stop"}, is_session_end=True)
+    finally:
+        # Runs without an api key too: SubagentStop writes state regardless.
+        removed = _state.prune_stale_sessions(keep=payload.get("session_id") or "")
+        if removed:
+            debug_log(f"SessionEnd: pruned {removed} stale session state dirs")

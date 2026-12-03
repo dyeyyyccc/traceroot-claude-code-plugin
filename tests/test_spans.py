@@ -72,6 +72,12 @@ def test_middle_truncate_empty_string_stays_empty(max_chars):
     assert spans.middle_truncate("", max_chars) == ""
 
 
+def test_middle_truncate_string_within_budget_is_unchanged():
+    """A value that fits the budget is not truncated, even at a budget of 1."""
+    assert spans.middle_truncate("x", 1) == "x"
+    assert spans.middle_truncate("x", 0) == "…[1 chars elided]…"
+
+
 def test_zero_max_chars_keeps_content_out_of_span_attributes():
     """End to end: max_chars=0 must not put prompt, reply or tool text on any span."""
     tracer, exp = _tracer()

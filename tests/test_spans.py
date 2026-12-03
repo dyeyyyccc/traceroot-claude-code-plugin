@@ -5,6 +5,7 @@ Uses the OpenTelemetry in-memory exporter to assert the span tree structure,
 attribute values, and correct token accounting.
 """
 
+import pytest
 from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -54,6 +55,40 @@ def test_emit_turn_builds_llm_and_tool_spans_with_session_and_tokens():
 def test_middle_truncate_keeps_head_and_tail():
     out = spans.middle_truncate("A" * 100 + "B" * 100, 40)
     assert out.startswith("A") and out.endswith("B") and len(out) < 210
+
+
+@pytest.mark.parametrize("max_chars", [0, 1, -5])
+def test_middle_truncate_tiny_budget_keeps_no_content(max_chars):
+    """A budget too small for a head and tail must not fall back to the full string."""
+    original = "SECRET-" * 20
+    out = spans.middle_truncate(original, max_chars)
+    assert "SECRET" not in out
+    assert str(len(original)) in out
+    assert len(out) < len(original)
+
+
+@pytest.mark.parametrize("max_chars", [0, -5, 40])
+def test_middle_truncate_empty_string_stays_empty(max_chars):
+    assert spans.middle_truncate("", max_chars) == ""
+
+
+def test_zero_max_chars_keeps_content_out_of_span_attributes():
+    """End to end: max_chars=0 must not put prompt, reply or tool text on any span."""
+    tracer, exp = _tracer()
+    turn = Turn(
+        user_msg={"message": {"role": "user", "content": "SECRET prompt"}, "timestamp": "2026-06-22T00:00:00Z"},
+        assistant_msgs=[{"type": "assistant", "requestId": "r1", "timestamp": "2026-06-22T00:00:01Z",
+            "message": {"id": "r1", "model": "claude-opus-4-8",
+                "content": [{"type": "text", "text": "SECRET reply"},
+                            {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "SECRET.py"}}],
+                "usage": {"input_tokens": 2, "output_tokens": 10}}}],
+        tool_results={"t1": {"content": "SECRET file body", "timestamp": "2026-06-22T00:00:02Z"}})
+    spans.build_turn_spans(tracer, turn, session_id="sess-1", git=("o/r", "abc"), tags=["claude-code"], max_chars=0)
+    finished = exp.get_finished_spans()
+    assert len(finished) == 3
+    for s in finished:
+        for key, value in s.attributes.items():
+            assert "SECRET" not in str(value), f"{s.name} {key} leaked: {value!r}"
 
 
 # ---------------------------------------------------------------------------

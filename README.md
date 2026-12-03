@@ -6,6 +6,18 @@ Each conversation turn becomes a trace in traceroot showing the LLM call, tool i
 
 ---
 
+## Requirements
+
+The hooks run through [`uv`](https://docs.astral.sh/uv/), which fetches Python 3.11+ and the traceroot SDK on demand. `uv` must be on your `PATH`:
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
+
+Without `uv` the plugin still installs, but the hooks fall back to your system `python3`, which normally lacks the SDK. They then exit quietly and no traces are sent.
+
+---
+
 ## Installation
 
 ### Plugin marketplace (recommended)
@@ -40,6 +52,8 @@ Set the following environment variables (or add them to your shell profile):
 |---|---|---|
 | `TRACEROOT_API_KEY` | Yes | Your traceroot API key. Find it at [app.traceroot.ai](https://app.traceroot.ai) → Settings → API Keys. |
 | `TRACEROOT_HOST_URL` | No | traceroot ingest endpoint. Defaults to the hosted service. Set this only when self-hosting. |
+| `TRACEROOT_PLUGIN_MAX_CHARS` | No | Longest prompt, reply, or tool input/output kept per span, in characters. Longer values keep their start and end and drop the middle. Default `20000`. |
+| `TRACEROOT_PLUGIN_DEBUG` | No | Set to `true` to write hook diagnostics to a log file (see [Troubleshooting](#troubleshooting)). Default off. |
 
 Example (add to `~/.zshrc` or `~/.bashrc`):
 
@@ -50,3 +64,19 @@ export TRACEROOT_API_KEY="tr-..."
 ```
 
 Restart Claude Code (or open a new terminal session) after setting the variables.
+
+---
+
+## Troubleshooting
+
+If no traces show up in traceroot:
+
+1. Check that `uv --version` works in the shell you start Claude Code from.
+2. Check that `TRACEROOT_API_KEY` is set. Without it no traces are sent.
+3. Turn on debug logging and run a turn:
+
+   ```bash
+   export TRACEROOT_PLUGIN_DEBUG=true
+   ```
+
+   The hooks never block Claude Code, so errors are not shown there. With debug on, each hook run and any error is appended to `~/.claude/state/traceroot/debug.log`.
